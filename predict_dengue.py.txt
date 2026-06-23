@@ -1,0 +1,294 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+sns.set_theme(style="whitegrid")
+pd.set_option("display.width", 120)
+
+CSV_PATH = "dengue_weather_2010_2020.csv"   # <-- the file produced by the build script
+df = pd.read_csv(CSV_PATH, parse_dates=["date"])
+print("Shape:", df.shape)
+print("Districts:", df['district'].nunique())
+print("Date range:", df['date'].min().date(), "->", df['date'].max().date())
+df.head()
+
+
+
+
+
+# Structure, summary statistics, missing values
+df.info()
+print()
+display(df.select_dtypes('number').describe().round(2))
+print("\nMissing values per column:")
+print(df.isna().sum())
+
+
+
+
+# 2a. Cases over time for a few representative districts (seasonality)
+focus = ["Colombo", "Gampaha", "Kandy", "Jaffna"]
+fig, ax = plt.subplots(figsize=(11,4))
+for d in focus:
+    sub = df[df['district']==d].sort_values('date')
+    ax.plot(sub['date'], sub['cases'], label=d, linewidth=1.2)
+ax.set_title("Monthly dengue cases over time (selected districts)")
+ax.set_xlabel("Date"); ax.set_ylabel("Cases"); ax.legend()
+plt.tight_layout(); plt.show()
+
+
+
+
+# 2b. Seasonality — average cases by month of year
+fig, ax = plt.subplots(figsize=(8,4))
+df.groupby('month')['cases'].mean().plot(kind='bar', ax=ax, color="#1d6fb8")
+ax.set_title("Average dengue cases by month of year (all districts)")
+ax.set_xlabel("Month"); ax.set_ylabel("Mean cases")
+plt.tight_layout(); plt.show()
+
+
+
+
+
+# 2c. Distribution of monthly cases (right-skewed -> justifies a percentile threshold)
+fig, axes = plt.subplots(1, 2, figsize=(12,4))
+sns.histplot(df['cases'], bins=50, ax=axes[0], color="#1d6fb8")
+axes[0].set_title("Distribution of monthly cases")
+sns.histplot(np.log1p(df['cases']), bins=50, ax=axes[1], color="#2a9d8f")
+axes[1].set_title("Distribution of log(1+cases)")
+plt.tight_layout(); plt.show()
+
+
+
+
+
+# 2d. Correlation heatmap of numeric features
+num = df[['cases','rainfall_mm','temp_avg','humidity']]
+fig, ax = plt.subplots(figsize=(6,5))
+sns.heatmap(num.corr(), annot=True, cmap="Blues", fmt=".2f", ax=ax)
+ax.set_title("Correlation between cases and weather")
+plt.tight_layout(); plt.show()
+
+
+
+
+
+df = df.sort_values(["district", "date"]).reset_index(drop=True)
+g = df.groupby("district")
+
+# Lag features
+for lag in [1, 2, 3]:
+    df[f"cases_lag{lag}"] = g["cases"].shift(lag)
+    df[f"rain_lag{lag}"]  = g["rainfall_mm"].shift(lag)
+    df[f"temp_lag{lag}"]  = g["temp_avg"].shift(lag)
+    df[f"humid_lag{lag}"] = g["humidity"].shift(lag)
+
+# Rolling 3-month means
+df["cases_roll3"] = g["cases"].transform(lambda s: s.rolling(3).mean())
+df["rain_roll3"]  = g["rainfall_mm"].transform(lambda s: s.rolling(3).mean())
+
+# Cyclical month encoding
+df["month_sin"] = np.sin(2*np.pi*df["month"]/12)
+df["month_cos"] = np.cos(2*np.pi*df["month"]/12)
+
+# Target: next-month cases above this district's historical 75th percentile
+thr = g["cases"].transform(lambda s: s.quantile(0.75))
+df["district_threshold"] = thr
+df["next_cases"] = g["cases"].shift(-1)
+df["outbreak"] = (df["next_cases"] > thr).astype(int)
+
+# Drop rows with NaN from shifting/rolling and the unknown final month per district
+df_model = df.dropna(subset=[c for c in df.columns if c.endswith(('lag1','lag2','lag3','roll3'))]
+                     + ["next_cases"]).reset_index(drop=True)
+print("Rows available for modelling:", len(df_model))
+print("\nClass balance (outbreak):")
+print(df_model['outbreak'].value_counts(normalize=True).round(3))
+
+
+
+
+
+
+
+
+# One-hot encode district, then assemble the feature matrix
+df_enc = pd.get_dummies(df_model, columns=["district"], prefix="dist")
+
+drop_cols = ["year","month","date","next_cases","outbreak","district_threshold"]
+feature_cols = [c for c in df_enc.columns if c not in drop_cols]
+
+X = df_enc[feature_cols]
+y = df_enc["outbreak"]
+year = df_enc["year"]
+print("Number of features:", len(feature_cols))
+print("Feature names:", feature_cols)
+
+
+
+
+
+
+
+
+train_mask = year <= 2018
+test_mask  = year >= 2019
+
+X_tr, X_te = X[train_mask], X[test_mask]
+y_tr, y_te = y[train_mask], y[test_mask]
+print("Train rows:", len(X_tr), "| Test rows:", len(X_te))
+print("Train outbreak rate:", round(y_tr.mean(),3), "| Test outbreak rate:", round(y_te.mean(),3))
+
+
+
+
+
+
+
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+
+models = {
+    "LogReg": Pipeline([("sc", StandardScaler()),
+                        ("clf", LogisticRegression(max_iter=2000, class_weight="balanced"))]),
+    "KNN":    Pipeline([("sc", StandardScaler()),
+                        ("clf", KNeighborsClassifier(n_neighbors=15))]),
+    "SVM":    Pipeline([("sc", StandardScaler()),
+                        ("clf", SVC(probability=True, class_weight="balanced", random_state=42))]),
+    "RF":     Pipeline([("clf", RandomForestClassifier(class_weight="balanced",
+                                                       n_estimators=300, random_state=42))]),
+}
+
+for name, m in models.items():
+    m.fit(X_tr, y_tr)
+    print(f"trained: {name}")
+
+
+
+
+
+
+from sklearn.model_selection import GridSearchCV
+
+rf_grid = {
+    "clf__n_estimators": [200, 400],
+    "clf__max_depth": [None, 8, 16],
+    "clf__min_samples_leaf": [1, 2, 4],
+}
+gs = GridSearchCV(models["RF"], rf_grid, cv=5, scoring="f1", n_jobs=-1)
+gs.fit(X_tr, y_tr)
+print("Best params:", gs.best_params_)
+print("Best CV F1: ", round(gs.best_score_, 3))
+best_rf = gs.best_estimator_
+
+
+
+
+
+
+
+
+from sklearn.metrics import (classification_report, confusion_matrix,
+                             roc_auc_score, ConfusionMatrixDisplay)
+
+y_pred = best_rf.predict(X_te)
+print("=== Tuned Random Forest — test set ===")
+print(classification_report(y_te, y_pred, digits=3))
+auc = roc_auc_score(y_te, best_rf.predict_proba(X_te)[:,1])
+print("ROC-AUC:", round(auc, 3))
+
+fig, ax = plt.subplots(figsize=(4.5,4))
+ConfusionMatrixDisplay(confusion_matrix(y_te, y_pred),
+                       display_labels=["No outbreak","Outbreak"]).plot(cmap="Blues", ax=ax)
+ax.set_title("Confusion matrix — tuned RF")
+plt.tight_layout(); plt.show()
+
+
+
+
+
+
+
+
+
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+
+rows = []
+for name, m in {**models, "RF_tuned": best_rf}.items():
+    p = m.predict(X_te)
+    rows.append([name,
+                 round(accuracy_score(y_te, p), 3),
+                 round(precision_score(y_te, p, zero_division=0), 3),
+                 round(recall_score(y_te, p, zero_division=0), 3),
+                 round(f1_score(y_te, p, zero_division=0), 3)])
+comparison = pd.DataFrame(rows, columns=["Model","Accuracy","Precision","Recall","F1"])
+comparison = comparison.sort_values("F1", ascending=False).reset_index(drop=True)
+display(comparison)
+
+fig, ax = plt.subplots(figsize=(8,4))
+comparison.set_index("Model")[["Precision","Recall","F1"]].plot(kind="bar", ax=ax)
+ax.set_title("Model comparison (test set)"); ax.set_ylabel("Score"); ax.set_ylim(0,1)
+plt.tight_layout(); plt.show()
+
+
+
+
+
+
+
+
+imp = pd.Series(best_rf.named_steps["clf"].feature_importances_, index=feature_cols)
+top = imp.sort_values().tail(12)
+fig, ax = plt.subplots(figsize=(8,5))
+top.plot.barh(ax=ax, color="#1d6fb8")
+ax.set_title("Top 12 features driving outbreak prediction (Random Forest)")
+plt.tight_layout(); plt.show()
+print("Top features:\n", top[::-1].round(4))
+
+
+
+
+
+
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+
+X_tr_scaled = StandardScaler().fit_transform(X_tr)
+pca = PCA(n_components=0.95, random_state=42).fit(X_tr_scaled)
+print("Components to keep 95% variance:", pca.n_components_, "of", X_tr.shape[1])
+print("Cumulative explained variance:", round(pca.explained_variance_ratio_.sum(), 3))
+
+fig, ax = plt.subplots(figsize=(7,4))
+ax.plot(np.cumsum(pca.explained_variance_ratio_), marker="o", ms=3)
+ax.axhline(0.95, color="red", ls="--", lw=1)
+ax.set_xlabel("Number of components"); ax.set_ylabel("Cumulative explained variance")
+ax.set_title("PCA — cumulative explained variance")
+plt.tight_layout(); plt.show()
+
+
+
+
+
+
+
+import joblib
+joblib.dump({"model": best_rf, "feature_cols": feature_cols}, "dengue_model.pkl")
+print("Saved dengue_model.pkl")
+
+# Example: predict on one test record
+sample = X_te.iloc[[0]]
+proba = best_rf.predict_proba(sample)[0, 1]
+print(f"\nOutbreak risk for sample record: {proba:.0%} ->",
+      "OUTBREAK LIKELY" if proba >= 0.5 else "low risk")
+
+
+
+
+
+
+
